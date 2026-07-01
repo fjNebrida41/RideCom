@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "289785310649",
+    "project_id": "ridecom-cad9d",
+    "storage_bucket": "ridecom-cad9d.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:289785310649:android:5136ae0b75c2c8e6901a68",
+        "android_client_info": {
+          "package_name": "com.fj.ridecom"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBya6Kv3qX_Shoe1FiwXfai93V4Xl0o20U"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
