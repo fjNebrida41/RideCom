@@ -18,6 +18,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -63,10 +64,6 @@ enum class VoiceState {
     Offline, Connecting, Connected, Reconnecting, Disconnected, ReconnectFailed
 }
 
-enum class MusicChannelState {
-    Idle, WaitingForJoiner, Connecting, Connected, Failed, Reconnecting
-}
-
 enum class PlaybackState {
     Stopped, Paused, Playing, WaitingForSync
 }
@@ -81,7 +78,6 @@ data class PlaybackSnapshot(
 
 data class RideSessionState(
     val voiceState: VoiceState = VoiceState.Offline,
-    val musicChannelState: MusicChannelState = MusicChannelState.Idle,
     val playbackState: PlaybackState = PlaybackState.Stopped,
     val sessionId: String? = null,
     val peerPresent: Boolean = false
@@ -159,6 +155,12 @@ fun RideComTheme(
 @Composable
 fun RideComApp(context: Context, settingsManager: SettingsManager, isDark: Boolean) {
     var currentScreen by remember { mutableStateOf("home") }
+
+    if (currentScreen != "home") {
+        BackHandler {
+            currentScreen = "home"
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -310,6 +312,9 @@ fun GlassButton(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LocalIntercomScreen(context: Context, role: String, settingsManager: SettingsManager, onBack: () -> Unit) {
+    BackHandler {
+        onBack()
+    }
     val isHost = role == "host"
     val scope = rememberCoroutineScope()
     val soundManager = remember { SoundManager() }
@@ -326,21 +331,13 @@ fun LocalIntercomScreen(context: Context, role: String, settingsManager: Setting
     var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var musicSelected by remember { mutableStateOf(false) }
     var musicTransferBusy by remember { mutableStateOf(false) }
+    var transferProgressMessage by remember { mutableStateOf("") }
     var pendingHostPlay by remember { mutableStateOf(false) }
     var pendingHostPlayPositionMs by remember { mutableIntStateOf(0) }
     
-    var musicChannelStatusText by remember { 
-        mutableStateOf(if (isHost) "Waiting for Joiner..." else "Connecting to Host...") 
-    }
-    var musicTransferStatusText by remember { mutableStateOf("Idle") }
-    var playbackStatusText by remember { mutableStateOf("Stopped") }
+    var playbackStatusText by remember { mutableStateOf("Off") }
 
     var showWaitButton by remember { mutableStateOf(false) }
-    var waitTimerSeconds by remember { mutableIntStateOf(0) }
-    var transferFinishedAt by remember { mutableStateOf<Long?>(null) }
-    
-    var transferCountdownActive by remember { mutableStateOf(false) }
-    var transferCountdownSeconds by remember { mutableIntStateOf(0) }
 
     var signalStrength by remember { mutableIntStateOf(100) }
 
@@ -380,11 +377,7 @@ fun LocalIntercomScreen(context: Context, role: String, settingsManager: Setting
     val isRemoteTalking = remoteMicLevel >= duckMicThreshold && !isRemoteMuted
 
     val canAddToQueue = isHost && 
-                        connected && 
-                        !musicTransferBusy && 
-                        musicQueue.size < 3 && 
-                        sessionState.musicChannelState == MusicChannelState.Connected && 
-                        musicShareManager?.isTransferReady == true
+                        musicQueue.size < 5
 
     var isDucking by remember { mutableStateOf(false) }
     LaunchedEffect(micLevel, remoteMicLevel, sessionState.voiceState, duckMicThreshold, isDuckingEnabled, isMuted, isRemoteMuted) {
@@ -402,7 +395,11 @@ fun LocalIntercomScreen(context: Context, role: String, settingsManager: Setting
             isDucking = false
         }
     }
-    val targetMusicVolume = if (isDucking) baseMusicVolume * duckMusicVolumeFactor else baseMusicVolume
+    val targetMusicVolume = if (isDucking) {
+        (if (isHost) baseMusicVolume else (lastHostVolume ?: 0.6f)) * duckMusicVolumeFactor
+    } else {
+        if (isHost) baseMusicVolume else (lastHostVolume ?: 0.6f)
+    }
 
     val displayedMusicVolume = if (isHost) {
         targetMusicVolume
@@ -411,40 +408,21 @@ fun LocalIntercomScreen(context: Context, role: String, settingsManager: Setting
     }
 
     LaunchedEffect(musicTransferBusy) {
-        if (musicTransferBusy) {
-            showWaitButton = true
-            waitTimerSeconds = 0
-            transferFinishedAt = null
-            transferCountdownActive = false
-        } else if (showWaitButton && transferFinishedAt == null) {
-            transferFinishedAt = System.currentTimeMillis()
-            transferCountdownActive = true
-        }
+        showWaitButton = musicTransferBusy
     }
 
-    LaunchedEffect(transferCountdownActive) {
-        if (transferCountdownActive) {
-            for (i in 10 downTo 1) {
-                transferCountdownSeconds = i
-                waitTimerSeconds = i
-                delay(1000)
-            }
-            transferCountdownActive = false
-            transferCountdownSeconds = 0
-            showWaitButton = false
-            waitTimerSeconds = 0
-            transferFinishedAt = null
-        }
-    }
+    var isDisposed by remember { mutableStateOf(false) }
 
     DisposableEffect(context) {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val callback = object : android.media.AudioDeviceCallback() {
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                if (isDisposed) return
                 activeAudioDevice = getIntercomAudioDevice(context)
                 useBluetoothForIntercom(context)
             }
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                if (isDisposed) return
                 activeAudioDevice = getIntercomAudioDevice(context)
                 useBluetoothForIntercom(context)
             }
@@ -453,6 +431,7 @@ fun LocalIntercomScreen(context: Context, role: String, settingsManager: Setting
         
         // Handle Audio Focus to recover Bluetooth after phone calls
         val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+            if (isDisposed) return@OnAudioFocusChangeListener
             if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
                 useBluetoothForIntercom(context)
                 activeAudioDevice = getIntercomAudioDevice(context)
@@ -480,18 +459,31 @@ fun LocalIntercomScreen(context: Context, role: String, settingsManager: Setting
         }
         
         onDispose {
-            webRtcManager?.sendPeerLeft()
+            isDisposed = true
+            try {
+                webRtcManager?.sendPeerLeft()
+            } catch (_: Exception) {}
+            
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                audioManager.abandonAudioFocusRequest(focusRequest!!)
+                try { audioManager.abandonAudioFocusRequest(focusRequest!!) } catch (_: Exception) {}
             } else {
                 @Suppress("DEPRECATION")
-                audioManager.abandonAudioFocus(focusChangeListener)
+                try { audioManager.abandonAudioFocus(focusChangeListener) } catch (_: Exception) {}
             }
-            audioManager.unregisterAudioDeviceCallback(callback)
+            try { audioManager.unregisterAudioDeviceCallback(callback) } catch (_: Exception) {}
+            
             micMonitor?.stop()
             webRtcManager?.dispose()
             musicShareManager?.stop()
-            mediaPlayer?.release()
+            
+            mediaPlayer?.let {
+                try {
+                    it.stop()
+                    it.release()
+                } catch (_: Exception) {}
+            }
+            mediaPlayer = null
+
             soundManager.release()
             context.stopService(serviceIntent)
         }
@@ -518,459 +510,6 @@ fun LocalIntercomScreen(context: Context, role: String, settingsManager: Setting
             hasSelectedTrack = musicSelected
         )
     }
-
-    LaunchedEffect(Unit) {
-        useBluetoothForIntercom(context)
-        activeAudioDevice = getIntercomAudioDevice(context)
-
-        val manager = WebRtcManager(
-            context = context,
-            onStatus = { status -> 
-                val newVoiceState = when (status) {
-                    "Connecting" -> VoiceState.Connecting
-                    "Connected" -> VoiceState.Connected
-                    "Reconnecting" -> VoiceState.Reconnecting
-                    "Disconnected" -> VoiceState.Disconnected
-                    "Reconnect Failed" -> VoiceState.ReconnectFailed
-                    "Peer left session" -> VoiceState.Disconnected
-                    else -> sessionState.voiceState
-                }
-                
-                if (newVoiceState != sessionState.voiceState) {
-                    println("RideCom: Voice State Changed: ${sessionState.voiceState} -> $newVoiceState")
-                }
-                
-                if (status == "Peer left session") {
-                    sessionState = sessionState.copy(
-                        voiceState = VoiceState.Disconnected,
-                        peerPresent = false,
-                        musicChannelState = MusicChannelState.Idle,
-                        playbackState = PlaybackState.Stopped
-                    )
-                    remoteMicLevel = 0
-                    isRemoteMuted = false
-                    musicTransferBusy = false
-                    musicChannelStatusText = if (isHost) "Joiner left session" else "Host left session"
-                    hostReadyTracks.clear()
-                    wasReconnecting = false
-                    musicShareManager?.cleanupTransferSocketsOnly()
-                    if (isHost) {
-                        musicShareManager?.startHostMusicServer(forceRestart = true)
-                    }
-                    return@WebRtcManager
-                }
-                
-                if (status == "Reconnecting") {
-                    wasReconnecting = true
-                    musicTransferBusy = false
-                    musicShareManager?.cleanupTransferSocketsOnly()
-                    remoteMicLevel = 0
-                    isRemoteMuted = false
-                    
-                    if (!isHost) {
-                        mediaPlayer?.pause()
-                        sessionState = sessionState.copy(
-                            voiceState = VoiceState.Reconnecting,
-                            playbackState = PlaybackState.WaitingForSync
-                        )
-                    } else {
-                        sessionState = sessionState.copy(voiceState = VoiceState.Reconnecting)
-                    }
-                } else if (status == "Connected") {
-                    sessionState = sessionState.copy(voiceState = VoiceState.Connected, peerPresent = true)
-                    if (wasReconnecting) {
-                        if (isHost) {
-                            musicShareManager?.startHostMusicServer(forceRestart = true)
-                            webRtcManager?.sendDuckingSettings(isDuckingEnabled, duckMicThreshold, duckMusicVolumeFactor)
-                            
-                            scope.launch {
-                                repeat(3) {
-                                    syncPlaybackStateToJoiner()
-                                    delay(if (it == 0) 500 else 1000)
-                                }
-                            }
-                        } else {
-                            getHotspotGatewayIp(context)?.let {
-                                musicShareManager?.connectAsJoiner(it, forceReconnect = true)
-                            }
-                        }
-                        webRtcManager?.mute(isMuted)
-                        webRtcManager?.sendMuteStatus(isMuted)
-                        webRtcManager?.sendMicLevel(micLevel)
-                        
-                        useBluetoothForIntercom(context)
-                        activeAudioDevice = getIntercomAudioDevice(context)
-                        
-                        wasReconnecting = false
-                    }
-                } else if (status == "Reconnect Failed") {
-                    sessionState = sessionState.copy(voiceState = VoiceState.ReconnectFailed)
-                }
-
-                if (soundFeedbackEnabled) {
-                    when (status) {
-                        "Connected" -> {
-                            if (wasReconnecting) soundManager.playReconnected()
-                            else if (!hasConnectedOnce) soundManager.playConnected()
-                        }
-                        "Disconnected" -> {
-                            if (!wasReconnecting) soundManager.playDisconnected()
-                        }
-                        "Reconnect Failed" -> soundManager.playDisconnected()
-                    }
-                }
-            },
-            onRemoteMicLevel = { level -> remoteMicLevel = level },
-            onRemoteMuteStatus = { muted -> isRemoteMuted = muted },
-            onRemoteTrackReady = { index ->
-                if (isHost) {
-                    hostReadyTracks[index] = true
-                    musicTransferStatusText = "Queue ready (${hostReadyTracks.size}/${musicQueue.size})"
-                    if (hostReadyTracks.size == musicQueue.size) {
-                        musicTransferBusy = false
-                    }
-                    syncPlaybackStateToJoiner()
-                }
-            },
-            onMusicCommand = { action, index, positionMs, volume ->
-                // Legacy support or fallback
-            },
-            onPlaybackSync = { message ->
-                if (!isHost) {
-                    val trackIndex = message.optInt("trackIndex")
-                    val positionMs = message.optInt("positionMs")
-                    val stateStr = message.optString("state")
-                    val volume = message.optDouble("volume").toFloat()
-                    val timestamp = message.optLong("timestamp")
-                    val hostHasSelectedTrack = message.optBoolean("hasSelectedTrack", true)
-                    
-                    if (!hostHasSelectedTrack) {
-                        sessionState = sessionState.copy(playbackState = PlaybackState.Stopped)
-                        playbackStatusText = "Waiting for Host music selection"
-                        mediaPlayer?.pause()
-                        musicSelected = false
-                    } else {
-                        val newPlaybackState = when(stateStr) {
-                            "playing" -> PlaybackState.Playing
-                            "paused" -> PlaybackState.Paused
-                            "stopped" -> PlaybackState.Stopped
-                            else -> PlaybackState.WaitingForSync
-                        }
-                        
-                        musicSelected = true
-
-                        val snapshot = PlaybackSnapshot(trackIndex, positionMs, newPlaybackState, volume, timestamp)
-                        latestHostPlaybackSnapshot = snapshot
-                        
-                        println("RideCom: Received sync - State: $newPlaybackState, Track: $trackIndex")
-
-                        lastHostVolume = volume
-                        mediaPlayer?.setVolume(volume, volume)
-                        
-                        currentQueueIndex = trackIndex
-                        val trackFile = joinerLocalQueue[trackIndex]
-                        
-                        sessionState = sessionState.copy(playbackState = newPlaybackState)
-                        
-                        if (trackFile != null) {
-                            val isNewTrack = playerTrackIndex != trackIndex
-                            if (isNewTrack || mediaPlayer == null) {
-                                mediaPlayer?.release()
-                                val player = createRideMusicPlayer(context, sourcePath = trackFile.absolutePath, volume = volume)
-                                mediaPlayer = player
-                                musicDuration = player.duration
-                                playerTrackIndex = trackIndex
-                            }
-                            
-                            mediaPlayer?.let { player ->
-                                when(newPlaybackState) {
-                                    PlaybackState.Playing -> {
-                                        val desync = abs(player.currentPosition - positionMs)
-                                        if (desync > 500) player.seekTo(positionMs)
-                                        if (!player.isPlaying) player.start()
-                                        playbackStatusText = "Track ${trackIndex + 1} Playing"
-                                    }
-                                    PlaybackState.Paused -> {
-                                        player.pause()
-                                        player.seekTo(positionMs)
-                                        playbackStatusText = "Paused by host"
-                                    }
-                                    PlaybackState.Stopped -> {
-                                        player.pause()
-                                        player.seekTo(0)
-                                        playbackStatusText = "Stopped by host"
-                                    }
-                                    else -> {}
-                                }
-                            }
-                            webRtcManager?.sendPlaybackSyncAck(
-                                trackIndex = trackIndex,
-                                appliedState = newPlaybackState.name.lowercase(),
-                                positionMs = mediaPlayer?.currentPosition ?: 0,
-                                hasTrackFile = true
-                            )
-                        } else {
-                            mediaPlayer?.pause()
-                            playbackStatusText = "Waiting for Track ${trackIndex + 1}..."
-                            pendingHostPlay = true
-                            pendingHostPlayPositionMs = positionMs
-                            webRtcManager?.sendPlaybackSyncAck(
-                                trackIndex = trackIndex,
-                                appliedState = newPlaybackState.name.lowercase(),
-                                positionMs = 0,
-                                hasTrackFile = false
-                            )
-                        }
-                    }
-                }
-            },
-            onPlaybackSyncAck = { message ->
-                if (isHost) {
-                    val trackIndex = message.optInt("trackIndex")
-                    val hasFile = message.optBoolean("hasTrackFile")
-                    val appliedState = message.optString("appliedState")
-                    
-                    println("RideCom: Received SyncAck - Track: $trackIndex, HasFile: $hasFile")
-
-                    musicTransferStatusText = if (hasFile) {
-                        "Joiner synced"
-                    } else {
-                        "Joiner waiting for track"
-                    }
-                }
-            },
-            onMusicChannelReady = {
-                if (isHost) {
-                    println("RideCom: Received musicChannelReady from Joiner")
-                    if (musicShareManager?.isTransferReady == true) {
-                        sessionState = sessionState.copy(musicChannelState = MusicChannelState.Connected)
-                        syncPlaybackStateToJoiner()
-                    }
-                }
-            },
-            onHeartbeat = {
-                sessionState = sessionState.copy(peerPresent = true)
-            }
-        )
-        webRtcManager = manager
-
-        val musicManager = MusicShareManager(
-            context = context,
-            onStatus = { status ->
-                musicChannelStatusText = status
-                musicTransferBusy = status.contains("sending", true) || status.contains("receiving", true)
-                
-                if (!isHost) {
-                    val isChannelFailed = status.contains("failed", true) || 
-                                       status.contains("lost", true) || 
-                                       status.contains("disconnected", true) || 
-                                       status.contains("not ready", true)
-                    
-                    if (isChannelFailed) {
-                        mediaPlayer?.pause()
-                        sessionState = sessionState.copy(playbackState = PlaybackState.WaitingForSync)
-                        playbackStatusText = "Music connection lost. Waiting for sync..."
-                    }
-                }
-            },
-            onChannelStateChanged = { newState ->
-                if (newState != sessionState.musicChannelState) {
-                    println("RideCom: Music Channel State Changed: ${sessionState.musicChannelState} -> $newState")
-                    sessionState = sessionState.copy(musicChannelState = newState)
-                    
-                    if (!isHost && newState == MusicChannelState.Connected) {
-                        webRtcManager?.sendMusicChannelReady()
-                    }
-
-                    if (isHost && newState == MusicChannelState.Connected && connected) {
-                        scope.launch {
-                            syncPlaybackStateToJoiner()
-                            delay(500)
-                            syncPlaybackStateToJoiner()
-                        }
-                    }
-                }
-            },
-            onTransferStarted = { index ->
-                musicTransferBusy = true
-                if (!isHost) {
-                    musicTransferStatusText = "Receiving Track ${index + 1}..."
-                }
-            },
-            onMusicReceived = { index, file ->
-                if (!isHost) {
-                    joinerLocalQueue[index] = file
-                    tracksReadyCount = joinerLocalQueue.size
-                    musicTransferStatusText = "Track ${index + 1} Ready"
-                    
-                    webRtcManager?.sendTrackReady(index)
-                    
-                    if (index == currentQueueIndex && pendingHostPlay) {
-                        val snapshot = latestHostPlaybackSnapshot
-                        if (snapshot != null) {
-                            if (snapshot.state == PlaybackState.Playing) {
-                                try {
-                                    mediaPlayer?.release()
-                                    val player = createRideMusicPlayer(context, sourcePath = file.absolutePath, volume = snapshot.volume)
-                                    mediaPlayer = player
-                                    musicDuration = player.duration
-                                    playerTrackIndex = index
-                                    player.seekTo(snapshot.positionMs)
-                                    player.start()
-                                    playbackStatusText = "Track ${index + 1} Playing"
-                                } catch (e: Exception) {
-                                    playbackStatusText = "Failed to start track"
-                                }
-                            } else {
-                                playbackStatusText = "Track ${index + 1} Ready (Paused by Host)"
-                                // Still need to load it so we are ready
-                                try {
-                                    mediaPlayer?.release()
-                                    val player = createRideMusicPlayer(context, sourcePath = file.absolutePath, volume = snapshot.volume)
-                                    mediaPlayer = player
-                                    musicDuration = player.duration
-                                    playerTrackIndex = index
-                                    player.seekTo(snapshot.positionMs)
-                                } catch (_: Exception) {}
-                            }
-                        }
-                        pendingHostPlay = false
-                    }
-                }
-            }
-        )
-        musicShareManager = musicManager
-
-        if (isHost) {
-            musicManager.startHostMusicServer()
-            manager.startAsHost()
-        } else {
-            scope.launch {
-                var gatewayIp: String? = null
-                // Retry getting hotspot IP for up to 10 seconds
-                for (i in 1..10) {
-                    gatewayIp = getHotspotGatewayIp(context)
-                    if (gatewayIp != null) break
-                    musicChannelStatusText = "Searching for Host... ($i/10)"
-                    delay(1000)
-                }
-                
-                gatewayIp?.let {
-                    musicManager.connectAsJoiner(it)
-                    manager.startAsJoiner(it)
-                } ?: run {
-                    sessionState = sessionState.copy(voiceState = VoiceState.Disconnected)
-                    musicChannelStatusText = "Connect to Host hotspot"
-                }
-            }
-        }
-
-        val monitor = MicLevelMonitor(context) { level -> micLevel = level }
-        micMonitor = monitor
-        monitor.start()
-    }
-
-    LaunchedEffect(isMuted, connected) {
-        webRtcManager?.mute(isMuted)
-        if (connected) webRtcManager?.sendMuteStatus(isMuted)
-    }
-
-    LaunchedEffect(sessionState.voiceState) {
-        if (sessionState.voiceState == VoiceState.Connected) hasConnectedOnce = true
-        if (sessionState.voiceState == VoiceState.ReconnectFailed) {
-            onBack()
-        }
-    }
-
-    LaunchedEffect(connected, micLevel) {
-        if (connected) webRtcManager?.sendMicLevel(micLevel)
-    }
-
-    val isMusicPlaying = sessionState.playbackState == PlaybackState.Playing
-
-    LaunchedEffect(isMusicPlaying, mediaPlayer) {
-        if (isMusicPlaying) {
-            while (isMusicPlaying) {
-                mediaPlayer?.let {
-                    musicCurrentPosition = it.currentPosition
-                }
-                delay(500)
-            }
-        }
-    }
-
-    LaunchedEffect(connected, sessionState.voiceState) {
-        if (!connected) {
-            mediaPlayer?.pause()
-            if (sessionState.voiceState == VoiceState.ReconnectFailed || (sessionState.voiceState == VoiceState.Disconnected && !hasConnectedOnce)) {
-                mediaPlayer?.release()
-                mediaPlayer = null
-                musicSelected = false
-                if (isHost) {
-                    musicChannelStatusText = "Connection Failed"
-                } else {
-                    musicChannelStatusText = "Waiting for Host"
-                }
-            } else if (sessionState.voiceState == VoiceState.Reconnecting) {
-                musicChannelStatusText = "Reconnecting..."
-                playbackStatusText = "Pausing - Reconnecting..."
-            }
-        }
-    }
-
-    LaunchedEffect(connected, isHost) {
-        if (isHost) {
-            signalStrength = 100
-            return@LaunchedEffect
-        }
-        
-        val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        while (true) {
-            val rssi = wifiManager.connectionInfo.rssi
-            // Map RSSI (-100 to -50) to 0-100%
-            signalStrength = when {
-                rssi >= -50 -> 100
-                rssi <= -100 -> 0
-                else -> (rssi + 100) * 2
-            }
-            if (signalStrength < 40 && soundFeedbackEnabled) {
-                soundManager.playWeakSignal()
-            }
-            delay(3000)
-        }
-    }
-
-    LaunchedEffect(targetMusicVolume, isMusicPlaying, connected, mediaPlayer) {
-        if (isMusicPlaying) {
-            mediaPlayer?.setVolume(targetMusicVolume, targetMusicVolume)
-        }
-    }
-
-    LaunchedEffect(isDuckingEnabled, duckMicThreshold, duckMusicVolumeFactor) {
-        if (isHost && connected) {
-            webRtcManager?.sendDuckingSettings(isDuckingEnabled, duckMicThreshold, duckMusicVolumeFactor)
-        }
-    }
-
-    LaunchedEffect(baseMusicVolume) {
-        if (isHost && connected) {
-            syncPlaybackStateToJoiner()
-        }
-    }
-
-    // Drifting correction for music sync
-    LaunchedEffect(isMusicPlaying, connected, isHost) {
-        if (isHost && connected && isMusicPlaying) {
-            while (isMusicPlaying) {
-                delay(3000)
-                mediaPlayer?.let {
-                    syncPlaybackStateToJoiner()
-                }
-            }
-        }
-    }
-
-    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
 
     fun loadQueueTrack(index: Int) {
         if (index < 0 || index >= musicQueue.size) return
@@ -1028,21 +567,574 @@ fun LocalIntercomScreen(context: Context, role: String, settingsManager: Setting
         }
     }
 
+    fun sendQueuedMusicToJoiner() {
+        if (!isHost || sessionState.voiceState != VoiceState.Connected) return
+
+        musicQueue.forEachIndexed { index, uri ->
+            println("RideCom: Re-sending queued track ${index + 1} to joiner")
+            hostReadyTracks[index] = false
+            musicShareManager?.sendMusic(index, uri)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        useBluetoothForIntercom(context)
+        activeAudioDevice = getIntercomAudioDevice(context)
+
+        val manager = WebRtcManager(
+            context = context,
+            onStatus = { status -> 
+                if (isDisposed) return@WebRtcManager
+                val newVoiceState = when (status) {
+                    "Connecting" -> VoiceState.Connecting
+                    "Connected" -> VoiceState.Connected
+                    "Reconnecting" -> VoiceState.Reconnecting
+                    "Disconnected" -> VoiceState.Disconnected
+                    "Reconnect Failed" -> VoiceState.ReconnectFailed
+                    "Peer left session" -> VoiceState.Disconnected
+                    else -> sessionState.voiceState
+                }
+                
+                if (newVoiceState != sessionState.voiceState) {
+                    println("RideCom: Voice State Changed: ${sessionState.voiceState} -> $newVoiceState")
+                }
+                
+                if (status == "Peer left session") {
+                    sessionState = sessionState.copy(
+                        voiceState = VoiceState.Disconnected,
+                        peerPresent = false,
+                        playbackState = PlaybackState.Stopped
+                    )
+                    remoteMicLevel = 0
+                    isRemoteMuted = false
+                    musicTransferBusy = false
+                    hostReadyTracks.clear()
+                    wasReconnecting = false
+                    musicShareManager?.cleanupTransferSocketsOnly()
+                    if (isHost) {
+                        musicShareManager?.startHostMusicServer()
+                    }
+                    if (soundFeedbackEnabled) soundManager.playDisconnected()
+                    return@WebRtcManager
+                }
+                
+                if (status == "Reconnecting") {
+                    wasReconnecting = true
+                    musicTransferBusy = false
+                    musicShareManager?.cleanupTransferSocketsOnly()
+                    remoteMicLevel = 0
+                    isRemoteMuted = false
+                    
+                    if (!isHost) {
+                        mediaPlayer?.pause()
+                        sessionState = sessionState.copy(
+                            voiceState = VoiceState.Reconnecting,
+                            playbackState = PlaybackState.WaitingForSync
+                        )
+                    } else {
+                        if (sessionState.playbackState == PlaybackState.Playing) {
+                            mediaPlayer?.pause()
+                        }
+                        sessionState = sessionState.copy(
+                            voiceState = VoiceState.Reconnecting,
+                            playbackState = PlaybackState.Paused
+                        )
+                    }
+                } else if (status == "Connected") {
+                    sessionState = sessionState.copy(voiceState = VoiceState.Connected, peerPresent = true)
+                    
+                    if (isHost) {
+                        musicShareManager?.startHostMusicServer()
+                        webRtcManager?.sendDuckingSettings(isDuckingEnabled, duckMicThreshold, duckMusicVolumeFactor)
+                        
+                        scope.launch {
+                            repeat(3) {
+                                syncPlaybackStateToJoiner()
+                                delay(500)
+                            }
+                        }
+                    } else {
+                        getHotspotGatewayIp(context)?.let {
+                            musicShareManager?.connectAsJoiner(it)
+                        }
+                    }
+                    
+                    webRtcManager?.mute(isMuted)
+                    webRtcManager?.sendMuteStatus(isMuted)
+                    webRtcManager?.sendMicLevel(micLevel)
+                    
+                    useBluetoothForIntercom(context)
+                    activeAudioDevice = getIntercomAudioDevice(context)
+                    
+                    wasReconnecting = false
+                } else if (status == "Reconnect Failed") {
+                    sessionState = sessionState.copy(voiceState = VoiceState.ReconnectFailed)
+                }
+
+                if (soundFeedbackEnabled) {
+                    when (status) {
+                        "Connected" -> {
+                            if (wasReconnecting) soundManager.playReconnected()
+                            else if (!hasConnectedOnce) soundManager.playConnected()
+                        }
+                        "Disconnected" -> {
+                            if (!wasReconnecting) soundManager.playDisconnected()
+                        }
+                        "Reconnect Failed" -> soundManager.playDisconnected()
+                        "Reconnecting" -> soundManager.playReconnecting()
+                    }
+                }
+            },
+            onRemoteMicLevel = { level -> remoteMicLevel = level },
+            onRemoteMuteStatus = { muted -> isRemoteMuted = muted },
+            onRemoteTrackReady = { index ->
+                if (isHost) {
+                    println("RideCom: Host received TrackReady for index=$index")
+                    hostReadyTracks[index] = true
+                    if (hostReadyTracks.size == musicQueue.size) {
+                        musicTransferBusy = false
+                    }
+                    syncPlaybackStateToJoiner()
+                }
+            },
+            onMusicCommand = { action, index, positionMs, volume ->
+                if (!isHost) {
+                    when (action) {
+                        "queue_remove" -> {
+                            joinerLocalQueue.remove(index)
+                            // Re-index remaining
+                            val newQueue = mutableMapOf<Int, File>()
+                            joinerLocalQueue.forEach { (k, v) ->
+                                if (k < index) newQueue[k] = v
+                                else if (k > index) newQueue[k - 1] = v
+                            }
+                            joinerLocalQueue.clear()
+                            joinerLocalQueue.putAll(newQueue)
+                            tracksReadyCount = joinerLocalQueue.size
+                            
+                            if (playerTrackIndex == index) {
+                                mediaPlayer?.stop()
+                                mediaPlayer?.release()
+                                mediaPlayer = null
+                                playerTrackIndex = -1
+                                playbackStatusText = "Track Removed"
+                            } else if (playerTrackIndex > index) {
+                                playerTrackIndex--
+                            }
+                        }
+                        "queue_clear" -> {
+                            joinerLocalQueue.clear()
+                            tracksReadyCount = 0
+                            mediaPlayer?.stop()
+                            mediaPlayer?.release()
+                            mediaPlayer = null
+                            playerTrackIndex = -1
+                            playbackStatusText = "Queue Cleared"
+                        }
+                    }
+                }
+            },
+            onPlaybackSync = { message ->
+                if (!isHost) {
+                    val trackIndex = message.optInt("trackIndex")
+                    val positionMs = message.optInt("positionMs")
+                    val stateStr = message.optString("state")
+                    val volume = message.optDouble("volume").toFloat()
+                    val timestamp = message.optLong("timestamp")
+                    val hostHasSelectedTrack = message.optBoolean("hasSelectedTrack", true)
+                    
+                    if (!hostHasSelectedTrack) {
+                        sessionState = sessionState.copy(playbackState = PlaybackState.Stopped)
+                        playbackStatusText = "Waiting for Host music selection"
+                        mediaPlayer?.pause()
+                        musicSelected = false
+                    } else {
+                        val newPlaybackState = when(stateStr) {
+                            "playing" -> PlaybackState.Playing
+                            "paused" -> PlaybackState.Paused
+                            "stopped" -> PlaybackState.Stopped
+                            else -> PlaybackState.WaitingForSync
+                        }
+                        
+                        musicSelected = true
+
+                        val snapshot = PlaybackSnapshot(trackIndex, positionMs, newPlaybackState, volume, timestamp)
+                        latestHostPlaybackSnapshot = snapshot
+                        
+                        println("RideCom: Received sync - State: $newPlaybackState, Track: $trackIndex")
+
+                        lastHostVolume = volume
+                        mediaPlayer?.setVolume(volume, volume)
+                        
+                        val trackFile = joinerLocalQueue[trackIndex]
+                        
+                        sessionState = sessionState.copy(playbackState = newPlaybackState)
+                        
+                        if (trackFile != null) {
+                            val isNewTrack = playerTrackIndex != trackIndex
+                            var playerError = false
+                            if (isNewTrack || mediaPlayer == null) {
+                                try {
+                                    mediaPlayer?.stop()
+                                    mediaPlayer?.release()
+                                    val player = createRideMusicPlayer(context, sourcePath = trackFile.absolutePath, volume = volume)
+                                    mediaPlayer = player
+                                    musicDuration = player.duration
+                                    playerTrackIndex = trackIndex
+                                } catch (e: Exception) {
+                                    println("RideCom: Failed to create player: ${e.message}")
+                                    playbackStatusText = "Playback Error"
+                                    playerError = true
+                                }
+                            }
+                            
+                            if (!playerError) {
+                                mediaPlayer?.let { player ->
+                                    player.setVolume(volume, volume)
+                                    when(newPlaybackState) {
+                                        PlaybackState.Playing -> {
+                                            val desync = abs(player.currentPosition - positionMs)
+                                            if (desync > 400) player.seekTo(positionMs)
+                                            if (!player.isPlaying) player.start()
+                                            playbackStatusText = "Track ${trackIndex + 1} Playing"
+                                        }
+                                        PlaybackState.Paused -> {
+                                            if (player.isPlaying) player.pause()
+                                            player.seekTo(positionMs)
+                                            playbackStatusText = "Paused by host"
+                                        }
+                                        PlaybackState.Stopped -> {
+                                            if (player.isPlaying) player.pause()
+                                            player.seekTo(0)
+                                            playbackStatusText = "Stopped by host"
+                                        }
+                                        else -> {}
+                                    }
+                                }
+                                webRtcManager?.sendPlaybackSyncAck(
+                                    trackIndex = trackIndex,
+                                    appliedState = newPlaybackState.name.lowercase(),
+                                    positionMs = mediaPlayer?.currentPosition ?: 0,
+                                    hasTrackFile = true
+                                )
+                            }
+                        } else {
+                            if (mediaPlayer?.isPlaying == true) {
+                                mediaPlayer?.pause()
+                            }
+                            playbackStatusText = "Waiting for Track ${trackIndex + 1}..."
+                            pendingHostPlay = true
+                            pendingHostPlayPositionMs = positionMs
+                            webRtcManager?.sendPlaybackSyncAck(
+                                trackIndex = trackIndex,
+                                appliedState = newPlaybackState.name.lowercase(),
+                                positionMs = 0,
+                                hasTrackFile = false
+                            )
+                        }
+                    }
+                }
+            },
+            onPlaybackSyncAck = { message ->
+                if (isHost) {
+                    val trackIndex = message.optInt("trackIndex")
+                    val hasFile = message.optBoolean("hasTrackFile", true)
+                    val type = message.optString("type")
+
+                    println("RideCom: Host received SyncAck/Request - Type: $type, Track: $trackIndex, HasFile: $hasFile")
+
+                    if (!hasFile && trackIndex in musicQueue.indices && !musicTransferBusy) {
+                        println("RideCom: Joiner missing Track ${trackIndex + 1}. Re-sending file.")
+                        hostReadyTracks[trackIndex] = false
+                        musicShareManager?.sendMusic(trackIndex, musicQueue[trackIndex])
+                    }
+
+                    if (type == "syncRequest") {
+                        scope.launch {
+                            repeat(3) {
+                                syncPlaybackStateToJoiner()
+                                delay(500)
+                            }
+                        }
+                    }
+                }
+            },
+            onMusicChannelReady = {
+                if (isHost) {
+                    println("RideCom: Received musicChannelReady from Joiner")
+
+                    scope.launch {
+                        sendQueuedMusicToJoiner()
+
+                        delay(1000)
+                        syncPlaybackStateToJoiner()
+
+                        delay(500)
+                        syncPlaybackStateToJoiner()
+                    }
+                }
+            },
+            onHeartbeat = {
+                sessionState = sessionState.copy(peerPresent = true)
+            }
+        )
+        webRtcManager = manager
+
+        val musicManager = MusicShareManager(
+            context = context,
+            onStatus = { status ->
+                musicTransferBusy = status.contains("sending", true) || status.contains("receiving", true)
+                if (musicTransferBusy) {
+                    transferProgressMessage = status
+                }
+
+                if (!isHost && status.contains("Music: connected", true)) {
+                    webRtcManager?.sendMusicChannelReady()
+                    webRtcManager?.sendSyncRequest()
+                }
+                
+                if (!isHost) {
+                    val isChannelFailed = status.contains("failed", true) || 
+                                       status.contains("lost", true) || 
+                                       status.contains("disconnected", true) || 
+                                       status.contains("not ready", true)
+                    
+                    if (isChannelFailed) {
+                        mediaPlayer?.pause()
+                        sessionState = sessionState.copy(playbackState = PlaybackState.WaitingForSync)
+                        playbackStatusText = "Music connection lost. Waiting for sync..."
+                    }
+                }
+            },
+            onTransferStarted = { index ->
+                musicTransferBusy = true
+            },
+            onMusicReceived = { index, file ->
+                if (!isHost) {
+                    if (file.exists() && file.length() > 0L) {
+                        println("RideCom: Joiner received track $index successfully. Path: ${file.absolutePath}, Size: ${file.length()} bytes")
+                        joinerLocalQueue[index] = file
+                        tracksReadyCount = joinerLocalQueue.size
+                        
+                        webRtcManager?.sendTrackReady(index)
+                        
+                        val snapshot = latestHostPlaybackSnapshot
+                        if (snapshot != null) {
+                            if (snapshot.trackIndex == index) {
+                                println("RideCom: Joiner auto-playing received track $index to match host snapshot")
+                                try {
+                                    mediaPlayer?.stop()
+                                    mediaPlayer?.release()
+                                    val player = createRideMusicPlayer(context, sourcePath = file.absolutePath, volume = snapshot.volume)
+                                    mediaPlayer = player
+                                    musicDuration = player.duration
+                                    playerTrackIndex = index
+                                    player.seekTo(snapshot.positionMs)
+                                    if (snapshot.state == PlaybackState.Playing) {
+                                        player.start()
+                                        playbackStatusText = "Track ${index + 1} Playing"
+                                    } else {
+                                        playbackStatusText = "Track ${index + 1} Ready (Host Paused)"
+                                    }
+                                } catch (e: Exception) {
+                                    println("RideCom: Joiner failed to play received track $index: ${e.message}")
+                                }
+                            }
+                        } else {
+                            println("RideCom: Joiner received track $index but no host snapshot. Requesting sync...")
+                            webRtcManager?.sendSyncRequest()
+                        }
+                    } else {
+                        println("RideCom: Joiner received invalid/empty file for track $index")
+                    }
+                }
+            }
+        )
+        musicShareManager = musicManager
+
+        if (isHost) {
+            musicManager.startHostMusicServer()
+            manager.startAsHost()
+        } else {
+            scope.launch {
+                var gatewayIp: String? = null
+                // Retry getting hotspot IP for up to 60 seconds (hotspot takes time to stabilize)
+                for (i in 1..30) {
+                    gatewayIp = getHotspotGatewayIp(context)
+                    if (gatewayIp != null) break
+                    delay(2000)
+                }
+                
+                gatewayIp?.let {
+                    musicManager.connectAsJoiner(it)
+                    manager.startAsJoiner(it)
+                } ?: run {
+                    sessionState = sessionState.copy(voiceState = VoiceState.Disconnected)
+                }
+            }
+        }
+
+        val monitor = MicLevelMonitor(context) { level -> micLevel = level }
+        micMonitor = monitor
+        monitor.start()
+    }
+
+    LaunchedEffect(connected) {
+        if (connected) {
+            if (isHost) {
+                musicShareManager?.startHostMusicServer()
+            } else {
+                getHotspotGatewayIp(context)?.let {
+                    musicShareManager?.connectAsJoiner(it)
+                }
+            }
+            if (!isHost) {
+                webRtcManager?.sendSyncRequest()
+            }
+        }
+    }
+
+    LaunchedEffect(isMuted, connected) {
+        webRtcManager?.mute(isMuted)
+        if (connected) webRtcManager?.sendMuteStatus(isMuted)
+    }
+
+    LaunchedEffect(sessionState.voiceState) {
+        if (sessionState.voiceState == VoiceState.Connected) hasConnectedOnce = true
+        if (sessionState.voiceState == VoiceState.ReconnectFailed) {
+            onBack()
+        }
+    }
+
+    LaunchedEffect(connected, micLevel) {
+        if (connected) webRtcManager?.sendMicLevel(micLevel)
+    }
+
+    val isMusicPlaying = sessionState.playbackState == PlaybackState.Playing
+
+    LaunchedEffect(isMusicPlaying, mediaPlayer) {
+        if (isMusicPlaying) {
+            while (isMusicPlaying) {
+                mediaPlayer?.let {
+                    musicCurrentPosition = it.currentPosition
+                }
+                delay(500)
+            }
+        }
+    }
+
+    LaunchedEffect(connected, sessionState.voiceState) {
+        if (!connected) {
+            mediaPlayer?.pause()
+            if (sessionState.voiceState == VoiceState.ReconnectFailed || (sessionState.voiceState == VoiceState.Disconnected && !hasConnectedOnce)) {
+                mediaPlayer?.release()
+                mediaPlayer = null
+                musicSelected = false
+            } else if (sessionState.voiceState == VoiceState.Reconnecting) {
+                playbackStatusText = "Pausing - Reconnecting..."
+            }
+        }
+    }
+
+    LaunchedEffect(connected, isHost) {
+        if (isHost) {
+            signalStrength = 100
+            return@LaunchedEffect
+        }
+        
+        val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        while (true) {
+            val rssi = wifiManager.connectionInfo.rssi
+            // Map RSSI (-100 to -50) to 0-100%
+            signalStrength = when {
+                rssi >= -50 -> 100
+                rssi <= -100 -> 0
+                else -> (rssi + 100) * 2
+            }
+            if (signalStrength < 40 && soundFeedbackEnabled) {
+                soundManager.playWeakSignal()
+            }
+            delay(3000)
+        }
+    }
+
+    LaunchedEffect(targetMusicVolume, isMusicPlaying, connected, mediaPlayer) {
+        if (isMusicPlaying) {
+            mediaPlayer?.setVolume(targetMusicVolume, targetMusicVolume)
+        }
+    }
+
+    LaunchedEffect(isDuckingEnabled, duckMicThreshold, duckMusicVolumeFactor) {
+        if (isHost && connected) {
+            webRtcManager?.sendDuckingSettings(isDuckingEnabled, duckMicThreshold, duckMusicVolumeFactor)
+        }
+    }
+
+    LaunchedEffect(baseMusicVolume) {
+        if (isHost && connected) {
+            syncPlaybackStateToJoiner()
+        }
+    }
+
+    LaunchedEffect(baseMusicVolume) {
+        if (isHost) {
+            hostPlaybackVolume = baseMusicVolume
+            if (connected) {
+                syncPlaybackStateToJoiner(volume = baseMusicVolume)
+            }
+        }
+    }
+
+    LaunchedEffect(sessionState.voiceState, musicSelected, hostPlaybackVolume) {
+        if (isHost && 
+            sessionState.voiceState == VoiceState.Connected
+        ) {
+            syncPlaybackStateToJoiner(volume = hostPlaybackVolume)
+        }
+    }
+
+    // Drifting correction for music sync
+    LaunchedEffect(isMusicPlaying, connected, isHost) {
+        if (isHost && connected && isMusicPlaying) {
+            while (isMusicPlaying) {
+                delay(3000)
+                mediaPlayer?.let {
+                    syncPlaybackStateToJoiner()
+                }
+            }
+        }
+    }
+
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+
     val musicPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         if (uri != null && isHost) {
-            if (musicQueue.size < 3) {
+            if (musicQueue.size < 5) {
                 val newIndex = musicQueue.size
                 musicQueue.add(uri)
+                hostReadyTracks[newIndex] = false
+
                 if (!musicSelected) {
                     loadQueueTrack(0)
                 }
-                // Send file to joiner immediately
-                musicTransferStatusText = "Sending Track ${newIndex + 1}..."
-                musicShareManager?.sendMusic(newIndex, uri, if (connected) "Connected" else "Disconnected")
+
+                println(
+                    "RideCom: Track selected index=$newIndex, " +
+                            "voiceState=${sessionState.voiceState}"
+                )
+
+                if (
+                    sessionState.voiceState == VoiceState.Connected
+                ) {
+                    println("RideCom: Sending Track ${newIndex + 1} now")
+                    musicShareManager?.sendMusic(newIndex, uri)
+                } else {
+                    println("RideCom: Delayed sending Track ${newIndex + 1}")
+                }
             } else {
-                musicTransferStatusText = "Queue is full (max 3)"
+                playbackStatusText = "Queue is full (max 5)"
             }
         }
     }
@@ -1323,9 +1415,7 @@ fun LocalIntercomScreen(context: Context, role: String, settingsManager: Setting
                     musicSelected = musicSelected,
                     musicTransferBusy = musicTransferBusy,
                     showWaitButton = showWaitButton,
-                    waitTimerSeconds = waitTimerSeconds,
-                    channelStatus = musicChannelStatusText,
-                    transferStatus = musicTransferStatusText,
+                    transferProgressMessage = transferProgressMessage,
                     playbackStatus = playbackStatusText,
                     musicVolume = if (isHost) baseMusicVolume else (lastHostVolume ?: 0.6f),
                     lastHostVolume = lastHostVolume,
@@ -1337,14 +1427,12 @@ fun LocalIntercomScreen(context: Context, role: String, settingsManager: Setting
                     tracksReady = if (isHost) hostReadyTracks[currentQueueIndex] == true && musicQueue.isNotEmpty() else joinerLocalQueue.containsKey(currentQueueIndex),
                     canAddToQueue = canAddToQueue,
                     onSelectMusic = {
-                        if (!canAddToQueue) {
-                            if (sessionState.musicChannelState != MusicChannelState.Connected) {
-                                musicChannelStatusText = "Connect Joiner music channel first."
-                            } else if (musicShareManager?.isTransferReady != true) {
-                                musicChannelStatusText = "Music channel not ready yet."
-                            }
-                        } else {
+                        if (canAddToQueue) {
                             musicPickerLauncher.launch("audio/*")
+                        } else {
+                            if (musicQueue.size >= 5) {
+                                playbackStatusText = "Queue is full (max 5)"
+                            }
                         }
                     },
                     onRemoveFromQueue = { index ->
@@ -1393,7 +1481,7 @@ fun LocalIntercomScreen(context: Context, role: String, settingsManager: Setting
                         val trackReady = hostReadyTracks[index] == true
                         if (isHost && !musicTransferBusy && connected) {
                              if (!trackReady) {
-                                 musicTransferStatusText = "Waiting for Joiner to receive track..."
+                                 playbackStatusText = "Waiting for Joiner to receive track..."
                              } else {
                                  loadQueueTrack(index)
                              }
@@ -1403,7 +1491,7 @@ fun LocalIntercomScreen(context: Context, role: String, settingsManager: Setting
                         val trackReady = hostReadyTracks[currentQueueIndex] == true
                         if (isHost && !musicTransferBusy && connected) {
                             if (!trackReady) {
-                                musicTransferStatusText = "Waiting for Joiner to receive track..."
+                                playbackStatusText = "Waiting for Joiner to receive track..."
                                 return@MusicCard
                             }
                             mediaPlayer?.let { player ->
@@ -1445,13 +1533,41 @@ fun LocalIntercomScreen(context: Context, role: String, settingsManager: Setting
 }
 
 fun createRideMusicPlayer(context: Context, sourceUri: Uri? = null, sourcePath: String? = null, volume: Float = 1.0f): MediaPlayer {
-    return MediaPlayer().apply {
-        setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-        if (sourceUri != null) setDataSource(context, sourceUri) else if (sourcePath != null) setDataSource(sourcePath)
-        isLooping = false
-        prepare()
-        setVolume(volume, volume)
+    val player = MediaPlayer().apply {
+        setAudioAttributes(AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build())
+        
+        setOnErrorListener { mp, what, extra ->
+            println("RideCom: MediaPlayer Error: what=$what, extra=$extra")
+            true
+        }
+        
+        setOnPreparedListener {
+            println("RideCom: MediaPlayer Prepared")
+        }
     }
+    
+    try {
+        if (sourceUri != null) {
+            player.setDataSource(context, sourceUri)
+        } else if (sourcePath != null) {
+            val file = File(sourcePath)
+            if (file.exists()) {
+                player.setDataSource(sourcePath)
+            } else {
+                println("RideCom: Player failed - File not found at $sourcePath")
+                return player
+            }
+        }
+        player.isLooping = false
+        player.prepare()
+        player.setVolume(volume, volume)
+    } catch (e: Exception) {
+        println("RideCom: createRideMusicPlayer Failed: ${e.message}")
+    }
+    return player
 }
 
 @Composable
@@ -1467,7 +1583,7 @@ fun StatusCard(sessionState: RideSessionState, activeAudioDevice: String, signal
                 color = accentColor
             )
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))
-            StatusItem(
+                StatusItem(
                 label = "Voice Connection",
                 status = sessionState.voiceState.name,
                 icon = Icons.Rounded.Link,
@@ -1479,24 +1595,9 @@ fun StatusCard(sessionState: RideSessionState, activeAudioDevice: String, signal
                 }
             )
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))
-            StatusItem(
-                label = "Music Channel",
-                status = when(sessionState.musicChannelState) {
-                    MusicChannelState.WaitingForJoiner -> "Waiting for joiner"
-                    else -> sessionState.musicChannelState.name
-                },
-                icon = Icons.Rounded.CellTower,
-                color = when(sessionState.musicChannelState) {
-                    MusicChannelState.Connected -> accentColor
-                    MusicChannelState.Reconnecting -> Color(0xFFFFC107)
-                    MusicChannelState.Failed -> Color(0xFFFF5252)
-                    else -> MaterialTheme.colorScheme.onSurface
-                }
-            )
-            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))
             
-            val playbackStatus = if (isHost && !musicSelected) {
-                 "Idle"
+            val playbackStatus = if (sessionState.playbackState == PlaybackState.Stopped || sessionState.playbackState == PlaybackState.WaitingForSync) {
+                 "Off"
             } else {
                  sessionState.playbackState.name
             }
@@ -1606,9 +1707,7 @@ fun MusicCard(
     musicSelected: Boolean,
     musicTransferBusy: Boolean,
     showWaitButton: Boolean,
-    waitTimerSeconds: Int,
-    channelStatus: String,
-    transferStatus: String,
+    transferProgressMessage: String,
     playbackStatus: String,
     musicVolume: Float,
     lastHostVolume: Float?,
@@ -1639,56 +1738,30 @@ fun MusicCard(
                     Text("Shared Music", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
                 }
                 if (isHost && musicQueue.isNotEmpty()) {
-                    Text("${musicQueue.size}/3", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
+                    Text("${musicQueue.size}/5", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
                 }
             }
             
             if (isHost && musicQueue.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(12.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    musicQueue.forEachIndexed { index, uri ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.clip(RoundedCornerShape(8.dp))
-                                .background(if (index == currentQueueIndex && musicSelected) accentColor.copy(alpha = 0.1f) else Color.Transparent)
-                                .padding(horizontal = 4.dp)
-                        ) {
-                            Text(
-                                text = "Track ${index + 1}",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = if (index == currentQueueIndex && musicSelected) accentColor else MaterialTheme.colorScheme.onSurface
-                            )
-                            IconButton(onClick = { onRemoveFromQueue(index) }, modifier = Modifier.size(20.dp)) {
-                                Icon(Icons.Rounded.Close, contentDescription = null, tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f), modifier = Modifier.size(12.dp))
-                            }
-                        }
-                        if (index < musicQueue.size - 1) {
-                            Text("  |  ", color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.2f), style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                }
+                // Individual track indicators removed as per user request
             }
 
             Spacer(modifier = Modifier.height(12.dp))
             
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                val displayStatus = when {
+                    sessionState.voiceState == VoiceState.Reconnecting -> "Reconnecting"
+                    musicTransferBusy -> transferProgressMessage
+                    !musicSelected -> "Off"
+                    tracksReady -> {
+                        if (isMusicPlaying) "Playing" else "Ready"
+                    }
+                    else -> "Ready"
+                }
+
                 Text(
-                    text = "Channel: $channelStatus",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                )
-                Text(
-                    text = "Transfer: $transferStatus",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                )
-                Text(
-                    text = "Playback: $playbackStatus",
+                    text = "Playback: $displayStatus",
                     style = MaterialTheme.typography.bodyMedium,
                     color = if (isMusicPlaying) accentColor else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f),
                     fontWeight = FontWeight.Bold
@@ -1698,21 +1771,13 @@ fun MusicCard(
             if (musicSelected && musicDuration > 0) {
                 Spacer(modifier = Modifier.height(12.dp))
                 Column {
-                    Slider(
-                        value = musicCurrentPosition.toFloat(),
-                        onValueChange = { onSeek(it.toInt()) },
-                        valueRange = 0f..musicDuration.toFloat(),
-                        enabled = isHost && connected,
-                        modifier = Modifier.fillMaxWidth().height(24.dp),
-                        colors = SliderDefaults.colors(
-                            thumbColor = if (isHost) MaterialTheme.colorScheme.onSurface else Color.Transparent,
-                            activeTrackColor = accentColor,
-                            inactiveTrackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f)
-                        )
-                    )
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(formatTime(musicCurrentPosition), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
-                        Text(formatTime(musicDuration), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Bottom) {
+                        Text(text = "Music Progress", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                        Text(text = "${formatTime(musicCurrentPosition)} / ${formatTime(musicDuration)}", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.ExtraBold, color = accentColor)
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Box(modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)).background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))) {
+                        Box(modifier = Modifier.fillMaxWidth(if (musicDuration > 0) musicCurrentPosition.toFloat() / musicDuration else 0f).fillMaxHeight().clip(RoundedCornerShape(4.dp)).background(Brush.horizontalGradient(colors = listOf(accentColor.copy(alpha = 0.6f), accentColor))))
                     }
                 }
             }
@@ -1756,40 +1821,43 @@ fun MusicCard(
             Spacer(modifier = Modifier.height(16.dp))
             if (isHost) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val addEnabled = canAddToQueue && !showWaitButton && sessionState.voiceState != VoiceState.Reconnecting
                     OutlinedButton(
                         onClick = onSelectMusic,
-                        enabled = canAddToQueue,
-                        modifier = Modifier.weight(1f),
+                        enabled = addEnabled,
+                        modifier = if (musicQueue.isNotEmpty()) Modifier.weight(1f) else Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, if (canAddToQueue) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f)),
+                        border = BorderStroke(1.dp, if (addEnabled) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f)),
                         colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = if (canAddToQueue) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.3f)
+                            contentColor = if (addEnabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.3f)
                         )
                     ) { Text("Add to Queue", style = MaterialTheme.typography.labelLarge) }
-                    Button(
-                        onClick = onTogglePlay,
-                        enabled = connected && musicSelected && !showWaitButton && tracksReady,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = accentColor.copy(alpha = 0.25f),
-                            contentColor = accentColor,
-                            disabledContainerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f),
-                            disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.2f)
-                        ),
-                        border = BorderStroke(1.dp, if (connected && musicSelected && !showWaitButton && tracksReady) accentColor.copy(alpha = 0.5f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))
-                    ) {
-                        Icon(if (isMusicPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, contentDescription = null)
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = if (showWaitButton) {
-                                if (waitTimerSeconds > 0) "Wait ($waitTimerSeconds)" else "Wait"
-                            } else if (isMusicPlaying) "Pause" else "Play",
-                            fontWeight = FontWeight.ExtraBold
-                        )
+                    
+                    if (musicQueue.isNotEmpty()) {
+                        Button(
+                            onClick = onTogglePlay,
+                            enabled = connected && musicSelected && !showWaitButton && tracksReady,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = accentColor.copy(alpha = 0.25f),
+                                contentColor = accentColor,
+                                disabledContainerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f),
+                                disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.2f)
+                            ),
+                            border = BorderStroke(1.dp, if (connected && musicSelected && !showWaitButton && tracksReady) accentColor.copy(alpha = 0.5f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))
+                        ) {
+                            Icon(if (isMusicPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, contentDescription = null)
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (showWaitButton) "Wait" else if (isMusicPlaying) "Pause" else "Play",
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
                     }
                 }
-            } else {
+            }
+else {
                 Text(text = "Host manages the shared playback", style = MaterialTheme.typography.bodySmall, color = accentColor, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center, fontWeight = FontWeight.Medium)
             }
         }
@@ -1830,12 +1898,53 @@ fun GlassCard(
 }
 
 fun getHotspotGatewayIp(context: Context): String? {
-    return try {
-        val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
-        val network = connectivityManager.activeNetwork ?: return null
-        val linkProperties = connectivityManager.getLinkProperties(network) ?: return null
-        linkProperties.routes.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }?.gateway?.hostAddress
-    } catch (e: Exception) { null }
+    try {
+        // Method 1: ConnectivityManager (Modern)
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        val activeNetwork = cm.activeNetwork
+        if (activeNetwork != null) {
+            val lp = cm.getLinkProperties(activeNetwork)
+            lp?.routes?.forEach { route ->
+                if (route.isDefaultRoute && route.gateway is Inet4Address) {
+                    val addr = route.gateway?.hostAddress
+                    if (addr != null && addr != "0.0.0.0") return addr
+                }
+            }
+        }
+
+        // Method 2: WifiManager DhcpInfo (Legacy but reliable on Hotspots)
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        val dhcp = wm.dhcpInfo
+        if (dhcp != null && dhcp.gateway != 0) {
+            val ip = (dhcp.gateway and 0xFF).toString() + "." +
+                    (dhcp.gateway shr 8 and 0xFF) + "." +
+                    (dhcp.gateway shr 16 and 0xFF) + "." +
+                    (dhcp.gateway shr 24 and 0xFF)
+            if (ip != "0.0.0.0") return ip
+        }
+
+        // Method 3: Network Interface (Fallback)
+        val interfaces = NetworkInterface.getNetworkInterfaces()
+        while (interfaces.hasMoreElements()) {
+            val intf = interfaces.nextElement()
+            if (intf.isLoopback || !intf.isUp) continue
+            val addrs = intf.inetAddresses
+            while (addrs.hasMoreElements()) {
+                val addr = addrs.nextElement()
+                if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                    val host = addr.hostAddress ?: continue
+                    // Typically gateway is .1 or .129 in Android hotspots
+                    if (host.startsWith("192.168.43.") || host.startsWith("192.168.49.")) {
+                        val parts = host.split(".")
+                        if (parts.size == 4) return "${parts[0]}.${parts[1]}.${parts[2]}.1"
+                    }
+                }
+            }
+        }
+    } catch (e: Exception) {
+        println("RideCom: IP Discovery Error: ${e.message}")
+    }
+    return null
 }
 
 fun getIntercomAudioDevice(context: Context): String {
@@ -1860,19 +1969,47 @@ fun getIntercomAudioDevice(context: Context): String {
 fun useBluetoothForIntercom(context: Context): String {
     val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+    
+    val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+    val hasWired = devices.any { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
+    val hasBluetooth = devices.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        // 1. Try Bluetooth SCO first for communication
         val bluetoothDevice = audioManager.availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
         if (bluetoothDevice != null) {
             audioManager.setCommunicationDevice(bluetoothDevice)
             return "Bluetooth enabled"
         }
+        
+        // 2. If wired headset is present, let the system handle it naturally (clear communication device)
+        if (hasWired) {
+            audioManager.clearCommunicationDevice()
+            return "Wired headset active"
+        }
+
+        // 3. Only force speaker if NO other output is available
+        if (!hasBluetooth && !hasWired) {
+            val speakerDevice = audioManager.availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            if (speakerDevice != null) {
+                audioManager.setCommunicationDevice(speakerDevice)
+            }
+        }
     } else {
         @Suppress("DEPRECATION")
-        audioManager.startBluetoothSco()
+        if (hasBluetooth) {
+            audioManager.startBluetoothSco()
+            audioManager.isBluetoothScoOn = true
+        } else {
+            audioManager.stopBluetoothSco()
+            audioManager.isBluetoothScoOn = false
+        }
+        
+        // Only force speakerphone if no external device is connected
         @Suppress("DEPRECATION")
-        audioManager.isBluetoothScoOn = true
+        audioManager.isSpeakerphoneOn = !hasWired && !hasBluetooth
     }
-    return "Default audio"
+    return "Audio routed"
 }
 
 class MicLevelMonitor(private val context: Context, private val onLevelChanged: (Int) -> Unit) {

@@ -18,8 +18,7 @@ class MusicShareManager(
     private val context: Context,
     private val onStatus: (String) -> Unit,
     private val onMusicReceived: (Int, File) -> Unit,
-    private val onTransferStarted: (Int) -> Unit = {},
-    private val onChannelStateChanged: (MusicChannelState) -> Unit = {}
+    private val onTransferStarted: (Int) -> Unit = {}
 ) {
     companion object {
         const val MUSIC_PORT = 8990
@@ -72,185 +71,108 @@ class MusicShareManager(
     private var joinerThread: Thread? = null
     private var receiverThread: Thread? = null
 
-    fun startHostMusicServer(forceRestart: Boolean = false) {
-        if (!forceRestart && running && isHostMode && serverSocket != null && !serverSocket!!.isClosed) {
-            println("MusicShareManager: Host server already running gen $musicGenerationId")
+    fun startHostMusicServer() {
+        if (running && isHostMode && serverSocket != null && !serverSocket!!.isClosed) {
+            println("MusicShareManager: Host server already running")
             return
         }
         
-        musicGenerationId++
-        val currentGen = musicGenerationId
-        println("MusicShareManager: Starting Host music server gen $currentGen (forceRestart=$forceRestart)")
-
-        if (forceRestart) {
-            cleanupAllSocketsAndThreads()
-        } else {
-            stop(emitStopped = false)
-        }
+        println("MusicShareManager: Starting Host music server")
+        stop(emitStopped = false)
         
         isHostMode = true
         running = true
         isMusicServerWaiting = true
-        onChannelStateChanged(MusicChannelState.WaitingForJoiner)
         println("MusicShareManager: Host music server started")
 
         hostThread = Thread {
             try {
-                println("MusicShareManager: Host waiting for Joiner gen $currentGen")
                 val server = ServerSocket().apply {
                     reuseAddress = true
-                    soTimeout = 0 // wait indefinitely for accept
+                    soTimeout = 0
                     bind(InetSocketAddress("0.0.0.0", MUSIC_PORT))
                 }
                 serverSocket = server
-                println("MusicShareManager: Host server listening on port $MUSIC_PORT gen $currentGen")
 
-                while (running && currentGen == musicGenerationId) {
-                    if (transferSocket == null || !isTransferReady) {
-                        emitStatus("Music: waiting for joiner...")
-                    }
-                    
+                while (running) {
                     val accepted = try {
                         server.accept()
                     } catch (e: Exception) {
-                        println("MusicShareManager: Host accept interrupted gen $currentGen: ${e.message}")
                         null
-                    } ?: break
+                    } ?: break 
 
-                    if (!running || currentGen != musicGenerationId) {
-                        println("MusicShareManager: Host rejected socket due to gen mismatch or shutdown (Current: $musicGenerationId, Thread: $currentGen)")
+                    if (!running) {
                         closeSocket(accepted)
                         break
                     }
 
-                    println("MusicShareManager: Host accepted Joiner socket gen $currentGen")
-                    
-                    // Close only the old transfer socket if any, NOT the server socket
-                    cleanupTransferSocketsOnly() 
-                    
-                    // Restore flags after cleanupTransferSocketsOnly reset them
-                    running = true
+                    println("MusicShareManager: Host accepted Joiner socket")
+                    cleanupTransferSocketsOnly()
                     
                     transferSocket = accepted.apply {
                         tcpNoDelay = true
                         keepAlive = true
-                        soTimeout = 10000 
                     }
 
                     isMusicServerWaiting = false
                     isTransferReady = true
-                    onChannelStateChanged(MusicChannelState.Connected)
                     emitStatus("Music: joiner connected")
-                    println("MusicShareManager: Host MusicChannelState.Connected gen $currentGen")
-                    
-                    startContinuousReceiver(transferSocket!!, currentGen)
-                    // Once connected, we break the accept loop so we don't immediately overwrite status
-                    // Failure will trigger handleMusicChannelFailure which restarts the server
-                    break
+
+                    startContinuousReceiver(transferSocket!!)
+// Do not break. Keep the host server alive so it can accept reconnects.
                 }
             } catch (e: Exception) {
-                if (running && currentGen == musicGenerationId) {
-                    println("MusicShareManager: Host server error gen $currentGen: ${formatError(e)}")
+                if (running) {
                     emitStatus("Music server error: ${formatError(e)}")
                     isTransferReady = false
                     isMusicServerWaiting = false
-                    onChannelStateChanged(MusicChannelState.Failed)
                 }
-            } finally {
-                println("MusicShareManager: Host server thread exiting gen $currentGen")
             }
         }.apply {
-            name = "RideCom-Music-Host-$currentGen"
+            name = "RideCom-Music-Host"
             start()
         }
     }
 
-    fun connectAsJoiner(hostIp: String, forceReconnect: Boolean = false) {
-        if (!forceReconnect && running && !isHostMode && transferSocket?.isConnected == true) return
+    fun connectAsJoiner(hostIp: String) {
+        if (running && !isHostMode && transferSocket?.isConnected == true) return
         
-        musicGenerationId++
-        val currentGen = musicGenerationId
-        println("MusicShareManager: Connecting as Joiner gen $currentGen")
-        retryCount = 0
-
-        if (forceReconnect) {
-            cleanupTransferSocketsOnly()
-        } else {
-            stop(emitStopped = false)
-        }
+        println("MusicShareManager: Connecting as Joiner")
+        stop(emitStopped = false)
         
         isHostMode = false
         hostIpAddress = hostIp
         running = true
         isMusicConnecting = true
-        onChannelStateChanged(MusicChannelState.Connecting)
         println("MusicShareManager: Joiner connecting to Host $hostIp")
 
-        startJoinerConnectionLoop(hostIp, currentGen)
-    }
-
-    private fun startJoinerConnectionLoop(hostIp: String, currentGen: Int) {
         joinerThread = Thread {
-            while (running && currentGen == musicGenerationId && retryCount < 5) {
-                try {
-                    emitStatus("Music: connecting to host...")
+            try {
+                emitStatus("Music: connecting to host...")
+                val client = Socket()
+                client.connect(InetSocketAddress(hostIp, MUSIC_PORT), CONNECT_TIMEOUT_MS)
 
-                    val client = Socket()
-                    client.tcpNoDelay = true
-                    client.keepAlive = true
-                    client.soTimeout = 10000
-                    client.connect(InetSocketAddress(hostIp, MUSIC_PORT), CONNECT_TIMEOUT_MS)
-
-                    if (currentGen != musicGenerationId) {
-                        println("MusicShareManager: Joiner rejected connection due to gen mismatch gen $currentGen")
-                        closeSocket(client)
-                        break
-                    }
-
-                    transferSocket = client
+                transferSocket = client
+                isMusicConnecting = false
+                isTransferReady = true
+                emitStatus("Music: connected")
+                
+                startContinuousReceiver(client)
+            } catch (e: Exception) {
+                if (running) {
+                    emitStatus("Music: connection failed")
                     isMusicConnecting = false
-                    isTransferReady = true
-                    retryCount = 0
-                    onChannelStateChanged(MusicChannelState.Connected)
-                    emitStatus("Music: connected to host")
-                    println("MusicShareManager: Joiner connected to Host socket gen $currentGen")
-                    println("MusicShareManager: Joiner MusicChannelState.Connected gen $currentGen")
-
-                    startContinuousReceiver(client, currentGen)
-                    break 
-                } catch (e: Exception) {
-                    if (running && currentGen == musicGenerationId) {
-                        retryCount++
-                        if (retryCount >= 5) {
-                            println("MusicShareManager: Joiner connection failed after retries gen $currentGen")
-                            emitStatus("Music: connection failed")
-                            isMusicConnecting = false
-                            isTransferReady = false
-                            onChannelStateChanged(MusicChannelState.Failed)
-                        } else {
-                            onChannelStateChanged(MusicChannelState.Reconnecting)
-                            emitStatus("Music: reconnecting... ($retryCount/5)")
-                            sleepQuietly(RETRY_DELAY_MS + 1000)
-                        }
-                    } else {
-                        break
-                    }
+                    isTransferReady = false
                 }
             }
         }.apply {
-            name = "RideCom-Music-Joiner-$currentGen"
+            name = "RideCom-Music-Joiner"
             start()
         }
     }
 
-    fun sendMusic(index: Int, uri: Uri, connectionStatus: String) {
-        if (connectionStatus != "Connected") {
-            emitStatus("Music: voice session not connected")
-            return
-        }
-        
+    fun sendMusic(index: Int, uri: Uri) {
         val socket = transferSocket
-        val currentGen = musicGenerationId
 
         if (!running || socket == null || socket.isClosed || !isTransferReady) {
             emitStatus("Music: channel not ready yet")
@@ -259,56 +181,37 @@ class MusicShareManager(
 
         Thread {
             synchronized(sendLock) {
-                if (sending) return@synchronized
                 sending = true
 
                 try {
-                    val inputStream = context.contentResolver.openInputStream(uri)
-
-                    if (inputStream == null) {
-                        emitStatus("Music: failed to open track ${index + 1}")
-                        return@synchronized
-                    }
-
+                    val inputStream = context.contentResolver.openInputStream(uri) ?: return@synchronized
                     val fileSize = getFileSize(uri)
 
-                    if (fileSize <= 0L) {
-                        emitStatus("Music: invalid file size for track ${index + 1}")
-                        inputStream.close()
-                        return@synchronized
-                    }
-
-                    if (fileSize > MAX_MUSIC_FILE_SIZE_BYTES) {
-                        emitStatus("Music: track ${index + 1} too large. Max is 300 MB")
+                    if (fileSize <= 0L || fileSize > MAX_MUSIC_FILE_SIZE_BYTES) {
+                        emitStatus("Music: track ${index + 1} invalid or too large")
                         inputStream.close()
                         return@synchronized
                     }
 
                     emitStatus("Sending track ${index + 1}...")
 
-                    val output = DataOutputStream(
-                        BufferedOutputStream(socket.getOutputStream())
-                    )
-
+                    val output = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
+                    socket.tcpNoDelay = true
                     output.writeInt(index)
                     output.writeLong(fileSize)
                     output.flush()
 
-                    val bufferedInput = BufferedInputStream(inputStream)
                     val buffer = ByteArray(BUFFER_SIZE)
                     var totalSent = 0L
                     var lastPercent = -1L
 
-                    while (running && currentGen == musicGenerationId) {
-                        val read = bufferedInput.read(buffer)
-
+                    while (running) {
+                        val read = inputStream.read(buffer)
                         if (read == -1) break
-
                         output.write(buffer, 0, read)
                         totalSent += read.toLong()
 
                         val percent = ((totalSent * 100L) / fileSize).coerceIn(0L, 100L)
-
                         if (percent != lastPercent) {
                             lastPercent = percent
                             emitStatus("Music: sending track ${index + 1} ($percent%)")
@@ -316,123 +219,70 @@ class MusicShareManager(
                     }
 
                     output.flush()
-                    bufferedInput.close()
-
-                    if (totalSent == fileSize) {
-                        emitStatus("Music: track ${index + 1} sent")
-                    } else {
-                        emitStatus("Music: track ${index + 1} send incomplete")
-                    }
+                    inputStream.close()
+                    emitStatus("Music: track ${index + 1} sent")
                 } catch (e: Exception) {
-                    if (running && currentGen == musicGenerationId) {
-                        val error = formatError(e)
-                        emitStatus("Music send error: $error")
-                        
-                        if (error.contains("Broken pipe", ignoreCase = true) || error.contains("Socket closed", ignoreCase = true)) {
-                            handleMusicChannelFailure(currentGen)
-                        }
+                    if (running) {
+                        emitStatus("Music send error")
                     }
                 } finally {
                     sending = false
                 }
             }
-        }.apply {
-            name = "RideCom-Music-Sender-$currentGen"
-            start()
-        }
+        }.start()
     }
 
-    private fun handleMusicChannelFailure(currentGen: Int) {
-        if (currentGen != musicGenerationId) return
-        isTransferReady = false
-        onChannelStateChanged(MusicChannelState.Reconnecting)
-        emitStatus("Music connection lost")
-        println("MusicShareManager: Music channel failure handled gen $currentGen")
-        
-        if (isHostMode) {
-            startHostMusicServer(forceRestart = true)
-        } else if (hostIpAddress != null) {
-            connectAsJoiner(hostIpAddress!!, forceReconnect = true)
-        }
-    }
-
-    private fun startContinuousReceiver(socket: Socket, currentGen: Int) {
+    private fun startContinuousReceiver(socket: Socket) {
         receiverThread = Thread {
             try {
-                val input = DataInputStream(
-                    BufferedInputStream(socket.getInputStream())
-                )
+                val input = DataInputStream(BufferedInputStream(socket.getInputStream()))
 
-                while (running && currentGen == musicGenerationId && !socket.isClosed) {
-                    val index = try {
-                        input.readInt()
-                    } catch (e: Exception) {
-                        if (running && currentGen == musicGenerationId) {
-                            emitStatus("Music: peer disconnected")
-                            println("MusicShareManager: Peer disconnected during readInt gen $currentGen")
-                            handleMusicChannelFailure(currentGen)
-                        }
-                        break
-                    }
+                while (running && !socket.isClosed) {
+                    val index = input.readInt()
+                    val fileSize = input.readLong()
 
-                    val fileSize = try {
-                        input.readLong()
-                    } catch (e: Exception) {
-                        if (running && currentGen == musicGenerationId) {
-                            emitStatus("Music: peer disconnected")
-                            println("MusicShareManager: Peer disconnected during readLong gen $currentGen")
-                            handleMusicChannelFailure(currentGen)
-                        }
-                        break
-                    }
-
-                    if (fileSize <= 0L) {
-                        emitStatus("Music: invalid incoming track")
+                    if (fileSize <= 0L || fileSize > MAX_MUSIC_FILE_SIZE_BYTES) {
+                        skipBytes(input, fileSize)
                         continue
                     }
 
-                    if (fileSize > MAX_MUSIC_FILE_SIZE_BYTES) {
-                        emitStatus("Music: incoming track too large")
-                        skipBytes(input, fileSize, currentGen)
-                        continue
-                    }
-
-                    mainHandler.post {
-                        onTransferStarted(index)
-                    }
-
-                    receiveOneMusicFile(input, index, fileSize, currentGen)
+                    mainHandler.post { onTransferStarted(index) }
+                    receiveOneMusicFile(input, index, fileSize)
                 }
             } catch (e: Exception) {
-                if (running && currentGen == musicGenerationId) {
-                    emitStatus("Music receive error: ${formatError(e)}")
-                }
+                // Ignore socket close/read error
             } finally {
                 closeSocket(socket)
 
                 if (transferSocket == socket) {
                     transferSocket = null
+                    isTransferReady = false
+                    sending = false
+
+                    if (isHostMode && running) {
+                        isMusicServerWaiting = true
+                        emitStatus("Music: waiting for joiner")
+                    } else if (running) {
+                        emitStatus("Music: disconnected")
+                    }
                 }
             }
         }.apply {
-            name = "RideCom-Music-Receiver-$currentGen"
+            name = "RideCom-Music-Receiver"
             start()
         }
     }
 
-    private fun receiveOneMusicFile(input: DataInputStream, index: Int, fileSize: Long, currentGen: Int) {
-        val tempFile = File(context.cacheDir, "ridecom_shared_music_temp_${currentGen}_$index.audio")
+    private fun receiveOneMusicFile(input: DataInputStream, index: Int, fileSize: Long) {
         val finalFile = File(context.cacheDir, "ridecom_shared_music_$index.audio")
 
         try {
-            FileOutputStream(tempFile).use { fileOutput ->
+            FileOutputStream(finalFile).use { fileOutput ->
                 val buffer = ByteArray(BUFFER_SIZE)
                 var totalReceived = 0L
                 var lastPercent = -1L
 
-                emitStatus("Music: receiving track ${index + 1}...")
-
-                while (running && currentGen == musicGenerationId && totalReceived < fileSize) {
+                while (running && totalReceived < fileSize) {
                     val remaining = fileSize - totalReceived
                     val readSize = minOf(buffer.size.toLong(), remaining).toInt()
                     val read = input.read(buffer, 0, readSize)
@@ -443,45 +293,20 @@ class MusicShareManager(
                     totalReceived += read.toLong()
 
                     val percent = ((totalReceived * 100L) / fileSize).coerceIn(0L, 100L)
-
                     if (percent != lastPercent) {
                         lastPercent = percent
                         emitStatus("Music: receiving track ${index + 1} ($percent%)")
                     }
                 }
-
                 fileOutput.flush()
-
-                if (totalReceived != fileSize) {
-                    emitStatus("Music: track ${index + 1} receive incomplete")
-                    return
-                }
             }
 
-            if (currentGen != musicGenerationId) return
-
-            if (finalFile.exists()) {
-                finalFile.delete()
-            }
-
-            val renamed = tempFile.renameTo(finalFile)
-
-            val readyFile = if (renamed) finalFile else tempFile
-
-            if (readyFile.exists() && readyFile.length() > 0L) {
+            if (finalFile.exists() && finalFile.length() > 0L) {
                 emitStatus("Music: track ${index + 1} ready")
-                println("MusicShareManager: Track $index ready ($readyFile) gen $currentGen")
-
-                mainHandler.post {
-                    onMusicReceived(index, readyFile)
-                }
-            } else {
-                emitStatus("Music: received track ${index + 1} is empty")
+                mainHandler.post { onMusicReceived(index, finalFile) }
             }
         } catch (e: Exception) {
-            if (running && currentGen == musicGenerationId) {
-                emitStatus("Music receive track error: ${formatError(e)}")
-            }
+            // Ignore
         }
     }
 
@@ -495,13 +320,9 @@ class MusicShareManager(
         } catch (_: Exception) {
         }
         transferSocket = null
-        
-        receiverThread?.interrupt()
-        receiverThread = null
     }
 
     private fun cleanupAllSocketsAndThreads() {
-        println("MusicShareManager: Cleaning up all sockets and threads gen $musicGenerationId")
         isTransferReady = false
         isMusicConnecting = false
         isMusicServerWaiting = false
@@ -518,25 +339,13 @@ class MusicShareManager(
         } catch (_: Exception) {
         }
         serverSocket = null
-
-        receiverThread?.interrupt()
-        receiverThread = null
-        
-        hostThread?.interrupt()
-        hostThread = null
-        
-        joinerThread?.interrupt()
-        joinerThread = null
     }
 
     fun stop(emitStopped: Boolean = true) {
-        println("MusicShareManager: Stopping MusicShareManager gen $musicGenerationId")
-        musicGenerationId++
         running = false
         cleanupAllSocketsAndThreads()
         isHostMode = false
         hostIpAddress = null
-        onChannelStateChanged(MusicChannelState.Idle)
         if (emitStopped) emitStatus("Music: stopped")
     }
 
@@ -551,16 +360,14 @@ class MusicShareManager(
         }
     }
 
-    private fun skipBytes(input: DataInputStream, byteCount: Long, currentGen: Int) {
+    private fun skipBytes(input: DataInputStream, byteCount: Long) {
         val buffer = ByteArray(BUFFER_SIZE)
         var remaining = byteCount
 
-        while (running && currentGen == musicGenerationId && remaining > 0L) {
+        while (running && remaining > 0L) {
             val readSize = minOf(buffer.size.toLong(), remaining).toInt()
             val read = input.read(buffer, 0, readSize)
-
             if (read == -1) break
-
             remaining -= read.toLong()
         }
     }

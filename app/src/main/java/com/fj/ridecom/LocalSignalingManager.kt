@@ -45,36 +45,45 @@ class LocalSignalingManager(
 
         serverThread = Thread {
             try {
-                onStatus("Starting host server on 0.0.0.0:$port...")
-
+                onStatus("Starting host server...")
                 val server = ServerSocket().apply {
                     reuseAddress = true
                     bind(InetSocketAddress("0.0.0.0", port))
                 }
-
                 serverSocket = server
-                onStatus("Waiting for joiner on port $port...")
 
-                val acceptedSocket = server.accept()
+                while (running) {
+                    onStatus("Waiting for joiner...")
+                    val acceptedSocket = try {
+                        server.accept()
+                    } catch (e: Exception) {
+                        if (running) onStatus("Accept error: ${e.message}")
+                        null
+                    } ?: continue
 
-                if (!running) {
-                    safeCloseSocket(acceptedSocket)
-                    return@Thread
+                    if (!running) {
+                        safeCloseSocket(acceptedSocket)
+                        break
+                    }
+
+                    // Clean up previous connection if it exists
+                    stopSignalingThreads()
+
+                    socket = acceptedSocket.apply {
+                        tcpNoDelay = true
+                        keepAlive = true
+                    }
+
+                    writer = BufferedWriter(OutputStreamWriter(socket!!.getOutputStream()))
+                    connected = true
+                    onStatus("Joiner connected")
+
+                    startWriter()
+                    startReader(socket!!)
+
+                    onConnected()
+                    // Keep the loop running to accept a new connection if the current one is lost
                 }
-
-                socket = acceptedSocket.apply {
-                    tcpNoDelay = true
-                    keepAlive = true
-                }
-
-                writer = BufferedWriter(OutputStreamWriter(socket!!.getOutputStream()))
-                connected = true
-                onStatus("Joiner connected: ${socket?.inetAddress?.hostAddress ?: "unknown"}")
-
-                startWriter()
-                startReader(socket!!)
-
-                onConnected()
             } catch (e: Exception) {
                 if (running) {
                     onStatus("Server error: ${formatError(e)}")
@@ -214,35 +223,38 @@ class LocalSignalingManager(
         }
     }
 
-    fun stop() {
-        running = false
+    private fun stopSignalingThreads() {
         connected = false
-
-        outgoingMessages.clear()
-
         try {
             writer?.close()
         } catch (_: Exception) {
         }
-
         try {
             socket?.close()
         } catch (_: Exception) {
         }
+        writer = null
+        socket = null
+        
+        readerThread?.interrupt()
+        writerThread?.interrupt()
+        readerThread = null
+        writerThread = null
+    }
+
+    fun stop() {
+        running = false
+        stopSignalingThreads()
+
+        outgoingMessages.clear()
 
         try {
             serverSocket?.close()
         } catch (_: Exception) {
         }
-
-        writer = null
-        socket = null
         serverSocket = null
-
         serverThread = null
         clientThread = null
-        readerThread = null
-        writerThread = null
     }
 
     private fun safeCloseSocket(target: Socket?) {

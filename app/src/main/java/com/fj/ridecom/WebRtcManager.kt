@@ -83,7 +83,11 @@ class WebRtcManager(
         if (localSignaling == null || force) {
             localSignaling?.stop()
             localSignaling = LocalSignalingManager(
-                onStatus = { _ -> },
+                onStatus = { status ->
+                    if (status.contains("error", ignoreCase = true) || status.contains("closed", ignoreCase = true)) {
+                        handleDisconnection("Signaling Error: $status")
+                    }
+                },
                 onConnected = {
                     createOffer()
                 },
@@ -117,7 +121,11 @@ class WebRtcManager(
         if (localSignaling == null || force) {
             localSignaling?.stop()
             localSignaling = LocalSignalingManager(
-                onStatus = { _ -> },
+                onStatus = { status ->
+                    if (status.contains("error", ignoreCase = true) || status.contains("closed", ignoreCase = true)) {
+                        handleDisconnection("Signaling Error: $status")
+                    }
+                },
                 onConnected = {
                 },
                 onMessage = { message ->
@@ -443,6 +451,13 @@ class WebRtcManager(
             "musicChannelReady" -> {
                 mainHandler.post { onMusicChannelReady(message) }
             }
+
+            "syncRequest" -> {
+                println("WebRtcManager: Received syncRequest from peer")
+                mainHandler.post { 
+                    onPlaybackSyncAck(message)
+                }
+            }
         }
     }
 
@@ -497,7 +512,7 @@ class WebRtcManager(
     }
 
     private fun mangleSdp(sdp: String): String {
-        return sdp.replace("useinbandfec=1", "useinbandfec=1;minptime=10")
+        return sdp.replace("useinbandfec=1", "useinbandfec=1;minptime=10;ptime=10")
     }
 
     fun sendMicLevel(level: Int) {
@@ -593,6 +608,14 @@ class WebRtcManager(
             .put("hasTrackFile", hasTrackFile)
             .put("timestamp", System.currentTimeMillis())
         
+        localSignaling?.send(message)
+    }
+
+    fun sendSyncRequest() {
+        val message = JSONObject()
+            .put("type", "syncRequest")
+            .put("sessionId", sessionId)
+            .put("timestamp", System.currentTimeMillis())
         localSignaling?.send(message)
     }
 
